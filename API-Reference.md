@@ -109,7 +109,10 @@ template <typename T, size_t Capacity> class Pool {
     // Default-construct an object in the first free slot; nullptr when full.
     T* alloc() noexcept;
 
-    // Destroy an object previously returned by alloc().
+    // Destroy an object previously returned by alloc(). A null pointer,
+    // a pointer outside this pool, an interior pointer, or a slot that
+    // is already free is ignored: without the check a double release
+    // destroys the object twice and underflows count_ to SIZE_MAX.
     void release(T* p) noexcept;
     void clear() noexcept;
 
@@ -170,6 +173,10 @@ struct StrView {
     // Implicit construction from a string literal / C string, for ergonomics
     // in application code and tests.
     constexpr StrView(const char* zstr) noexcept;
+
+    // `StrView s = nullptr;` would otherwise walk off a null pointer in
+    // cstr_len. Use StrView{} for the empty view.
+    StrView(decltype(nullptr)) = delete;
     constexpr bool empty() const noexcept;
     constexpr char operator[](size_t i) const noexcept;
     ByteSpan bytes() const noexcept;
@@ -222,11 +229,16 @@ template <typename T, size_t Capacity> class StaticVector {
 
     // Remove element i, shifting the tail left. Preserves relative order —
     // the broker relies on this for in-order message delivery.
+    // Out-of-range indices are ignored.
     void remove_ordered(size_t i) noexcept;
 
     // Remove element i by moving the last element into its place. O(1),
-    // does not preserve order.
+    // does not preserve order. Out-of-range indices are ignored.
     void remove_unordered(size_t i) noexcept;
+
+    // No-op on an empty vector. The guard matters: without it size_
+    // underflows to SIZE_MAX and every later iteration walks off the end,
+    // which is a far worse failure than doing nothing.
     void pop_back() noexcept;
     void clear() noexcept;
 };
@@ -422,7 +434,9 @@ constexpr size_t packet_overhead = 5;
 
 // Frame a body that was written at buf + packet_overhead: places the
 // fixed header directly before the body so the packet is contiguous.
-// Returns the full packet span.
+// Returns the full packet span, or an empty span when body_len exceeds
+// what a Remaining Length varint can express — returning the span
+// regardless would describe bytes that were never written.
 inline ByteSpan frame_packet(uint8_t* buf, uint8_t first_byte, size_t body_len);
 inline ByteSpan build_connack(uint8_t* buf, size_t cap, bool session_present, ConnackCode code);
 inline ByteSpan build_publish(uint8_t* buf, size_t cap, StrView topic, ByteSpan payload, QoS qos, bool retain, bool dup, uint16_t packet_id);
@@ -634,6 +648,22 @@ struct AllowAllSecurity {
     bool authorize_subscribe(const Context&, StrView filter);
     bool authorize_receive(const Context&, StrView topic);
 };
+template <typename T, typename = void> struct traits_max_idle_ms {
+    static constexpr uint32_t value = 0;
+};
+template <typename T> struct traits_max_idle_ms<T, decltype((void)T::max_idle_ms)> {
+    static constexpr uint32_t value = T::max_idle_ms;
+};
+
+// A transport that publishes its connection capacity lets the broker
+// check at compile time that the two agree; one that does not is
+// assumed to be correctly sized (0 = "did not say").
+template <typename T, typename = void> struct transport_max_connections {
+    static constexpr size_t value = 0;
+};
+template <typename T> struct transport_max_connections<T, decltype((void)T::max_connections)> {
+    static constexpr size_t value = T::max_connections;
+};
 template <typename Traits, typename Transport, typename Security = AllowAllSecurity> class Broker {
     static constexpr size_t max_connections = Traits::max_connections;
     explicit Broker(Transport& transport) noexcept;
@@ -724,6 +754,17 @@ struct DefaultTraits {
 
     // A connection must complete its CONNECT handshake within this time.
     static constexpr uint32_t connect_timeout_ms = 10000;
+
+    // Reclaim connections from clients that connected with keep-alive 0
+    // (which MQTT defines as "never time out") after this long without
+    // traffic. 0 disables it, matching the letter of the spec.
+    //
+    // Without this, a client that connects with keep-alive 0 and then
+    // goes silent holds its connection and session slot forever. That is
+    // conformant, but on a broker with a handful of slots it is also all
+    // an attacker needs. The member is optional: traits that omit it
+    // behave as if it were 0.
+    static constexpr uint32_t max_idle_ms = 0;
 };
 ```
 </details>
@@ -791,6 +832,11 @@ template <typename Traits, typename AuthCtx> struct Session {
     struct Subscription {
         FixedString<Traits::max_topic_len> filter;
         QoS granted = QoS::at_most_once;
+
+        // Scratch flag owned by SUBSCRIBE handling: set when *this*
+        // SUBSCRIBE granted the entry, cleared once its retained
+        // messages have been replayed. Never read outside that handler.
+        bool retain_pending = false;
     };
 
     // An owned copy of a QoS 1/2 message being delivered to this
@@ -897,7 +943,9 @@ template <size_t MaxUsers, size_t MaxRules, size_t MaxNameLen = 32, size_t MaxSe
         read_write = 3,
     };
 
-    // False when the table is full or an argument exceeds a capacity.
+    // False when the table is full, an argument exceeds a capacity, or
+    // the username is already registered (a duplicate is almost always a
+    // config typo, and silently keeping the first entry hides it).
     bool add_user(StrView username, StrView password, uint8_t role);
 
     // Give clients that connect without a username this role. Without
@@ -959,8 +1007,13 @@ Rules:
   same thread (or be externally serialized).
 - now_ms is a monotonic millisecond clock; wrap-around is handled.
 
+- A transport may publish `static constexpr size_t max_connections`.
+  When it does, Broker static_asserts that it is at least
+  Traits::max_connections, which catches a mis-sized transport at
+  compile time instead of as an out-of-bounds write.
+
 See transports/posix/ for reference implementations (TCP, unix
-domain sockets, pipes) and transports/tls_skeleton.hpp for how a TLS
+domain sockets, pipes) and transports/tls_adapter.hpp for how a TLS
 engine slots in between.
 
 <details><summary>Public declarations</summary>
@@ -1040,6 +1093,12 @@ transport.run(broker);   // returns when the connection ends
 
 ```cpp
 template <size_t OutBufSize = 4096> class PipeTransport {
+    // The pipe transport serves exactly one connection, index 0.
+    static constexpr size_t max_connections = 1;
+
+    // See StreamServerTransport: bounded drain so a chatty peer cannot
+    // starve broker.tick().
+    static constexpr int max_reads_per_pass = 8;
     PipeTransport() = default;
     PipeTransport(const PipeTransport&) = delete;
     PipeTransport& operator=(const PipeTransport&) = delete;
@@ -1078,6 +1137,15 @@ slow consumer and gets dropped by the broker (send() returns false).
 constexpr int stream_send_flags = MSG_NOSIGNAL;
 constexpr int stream_send_flags = 0;
 template <size_t MaxConns, size_t OutBufSize = 4096> class StreamServerTransport {
+    // Published so Broker can static_assert that the transport has at
+    // least Traits::max_connections slots.
+    static constexpr size_t max_connections = MaxConns;
+
+    // Reads taken from one connection per poll pass. Without a cap, a
+    // peer that keeps its socket full is drained until EAGAIN, which
+    // starves every other connection and stops broker.tick() — and with
+    // it the keep-alive and handshake timeouts — from running at all.
+    static constexpr int max_reads_per_pass = 8;
     StreamServerTransport() = default;
     StreamServerTransport(const StreamServerTransport&) = delete;
     StreamServerTransport& operator=(const StreamServerTransport&) = delete;
@@ -1119,7 +1187,12 @@ transport.run(broker);
 template <size_t MaxConns, size_t OutBufSize = 4096> class TcpTransport : public StreamServerTransport<MaxConns, OutBufSize> {
     // Listen on all interfaces. Pass port 0 to let the OS pick one
     // (see port() afterwards — handy for tests).
-    bool open(uint16_t port);
+    //
+    // bind_addr restricts the listening interface: "127.0.0.1" keeps a
+    // plaintext broker off the network entirely, which is the right
+    // default for anything not fronted by TLS. nullptr means all
+    // interfaces.
+    bool open(uint16_t port, const char* bind_addr = nullptr);
 
     // The actually bound port (differs from open()'s argument for port 0).
     uint16_t port() const;
@@ -1150,7 +1223,13 @@ transport.run(broker);
 ```cpp
 template <size_t MaxConns, size_t OutBufSize = 4096> class UnixSocketTransport : public StreamServerTransport<MaxConns, OutBufSize> {
     ~UnixSocketTransport();
-    bool open(const char* path);
+
+    // The socket file is created with mode 0600 by default: this
+    // transport's entire security story is filesystem permissions, and
+    // inheriting the process umask usually means 0755 — connectable by
+    // every local user. Pass a wider mode (e.g. 0660 with a shared
+    // group) deliberately if clients run as other users.
+    bool open(const char* path, mode_t mode = 0600);
 };
 ```
 </details>
@@ -1221,8 +1300,10 @@ struct NullTlsEngine {
 // piece; 16384 covers the TLS maximum, embedded deployments typically
 // negotiate the max_fragment_length extension and shrink this.
 template <typename Engine, typename RawTransport, size_t MaxConns, size_t BufSize = 4096> class TlsAdapter {
+    // Published so Broker can static_assert against Traits.
+    static constexpr size_t max_connections = MaxConns;
     explicit TlsAdapter(RawTransport& raw) noexcept;
-    Engine& engine(size_t ci) noexcept;
+    Engine* engine(size_t ci) noexcept;
     bool send(size_t ci, ByteSpan plaintext);
     void close(size_t ci);
     template <typename B> struct Driver {

@@ -18,6 +18,7 @@ struct MyTraits {
     static constexpr size_t max_pending_per_session = 8;
     static constexpr size_t max_inbound_qos2 = 8;
     static constexpr uint32_t connect_timeout_ms = 10000;
+    static constexpr uint32_t max_idle_ms = 0;
 };
 
 minimosq::Broker<MyTraits, MyTransport> broker{transport};
@@ -38,6 +39,7 @@ minimosq::Broker<MyTraits, MyTransport> broker{transport};
 | `max_pending_per_session` | `8` | Per-session outbound queue: in-flight QoS 1/2 messages plus messages queued for a disconnected persistent session. |
 | `max_inbound_qos2` | `8` | Inbound QoS 2 PUBLISH ids being tracked for exactly-once delivery (between PUBLISH and PUBREL). Size to the peak number of unacknowledged QoS 2 publishes a client may have in flight. |
 | `connect_timeout_ms` | `10000` | A connection must complete its CONNECT handshake within this time. |
+| `max_idle_ms` | `0` | Reclaim connections from clients that connected with keep-alive 0 (which MQTT defines as "never time out") after this long without traffic. 0 disables it, matching the letter of the spec.  Without this, a client that connects with keep-alive 0 and then goes silent holds its connection and session slot forever. That is conformant, but on a broker with a handful of slots it is also all an attacker needs. The member is optional: traits that omit it behave as if it were 0. |
 
 ## Measured footprint
 
