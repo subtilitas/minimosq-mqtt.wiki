@@ -1,1 +1,1 @@
-_Generated from [`197700f`](https://github.com/subtilitas/minimosq-mqtt/commit/197700f2f17c6771975a8d003ea051c9790c9f1d) by `tools/gen_docs.py`. Edits made here are overwritten — send a pull request against `docs/` instead._
+_Generated from [`51c824b`](https://github.com/subtilitas/minimosq-mqtt/commit/51c824b813422d044613171c125d8e4f9e8516f2) by `tools/gen_docs.py`. Edits made here are overwritten — send a pull request against `docs/` instead._
