@@ -6,6 +6,7 @@
 * [Security & ACLs](Security)
 * [Transports](Transports)
 * [TLS](TLS)
+* [Observability](Observability)
 * [Porting](Porting)
 * [API reference](API-Reference)
 * [Design notes](Design-Notes)

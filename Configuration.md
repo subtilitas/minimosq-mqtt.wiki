@@ -19,6 +19,7 @@ struct MyTraits {
     static constexpr size_t max_inbound_qos2 = 8;
     static constexpr uint32_t connect_timeout_ms = 10000;
     static constexpr uint32_t max_idle_ms = 0;
+    static constexpr uint32_t session_expiry_ms = 0;
 };
 
 minimosq::Broker<MyTraits, MyTransport> broker{transport};
@@ -40,6 +41,7 @@ minimosq::Broker<MyTraits, MyTransport> broker{transport};
 | `max_inbound_qos2` | `8` | Inbound QoS 2 PUBLISH ids being tracked for exactly-once delivery (between PUBLISH and PUBREL). Size to the peak number of unacknowledged QoS 2 publishes a client may have in flight. |
 | `connect_timeout_ms` | `10000` | A connection must complete its CONNECT handshake within this time. |
 | `max_idle_ms` | `0` | Reclaim connections from clients that connected with keep-alive 0 (which MQTT defines as "never time out") after this long without traffic. 0 disables it, matching the letter of the spec.  Without this, a client that connects with keep-alive 0 and then goes silent holds its connection and session slot forever. That is conformant, but on a broker with a handful of slots it is also all an attacker needs. The member is optional: traits that omit it behave as if it were 0. |
+| `session_expiry_ms` | `0` | Discard a disconnected persistent (clean-session=0) session after this long without a connection. 0 disables it, which is the letter of MQTT 3.1.1 — the protocol has no session expiry, so a session is meant to live until its client returns.  That is fine for a closed system and untenable for an open one. A client that connects with clean-session=0 and then disconnects cleanly leaves its session behind forever; max_sessions of those fill the pool with no connection left to reclaim, and every later client gets CONNACK 0x03. Independently of this timer the broker evicts the longest-disconnected session rather than refuse a new client, so a full pool is never fatal — but the timer is what stops dead sessions accumulating in the first place, and eviction is the fallback, not the plan. The member is optional: traits that omit it behave as if it were 0. |
 
 ## Measured footprint
 
@@ -48,19 +50,19 @@ documentation build, so these are real `sizeof` values, not estimates.
 
 | Configuration | Connections | Sessions | Max packet | Max payload | `sizeof(Broker)` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Minimal | 2 | 2 | 256 B | 128 B | **2,704 B** |
-| Small | 4 | 4 | 512 B | 256 B | **12,608 B** |
-| DefaultTraits | 8 | 8 | 1024 B | 512 B | **78,152 B** |
-| Gateway | 16 | 24 | 2048 B | 1024 B | **611,432 B** |
+| Minimal | 2 | 2 | 256 B | 128 B | **2,744 B** |
+| Small | 4 | 4 | 512 B | 256 B | **12,680 B** |
+| DefaultTraits | 8 | 8 | 1024 B | 512 B | **78,288 B** |
+| Gateway | 16 | 24 | 2048 B | 1024 B | **611,824 B** |
 
 Where the bytes go in the default configuration:
 
 | Component | Bytes |
 | --- | ---: |
 | Per connection (frame parser + state) | 1,040 |
-| Per session (subs, queues, will) | 7,248 |
+| Per session (subs, queues, will) | 7,264 |
 | Per retained message | 664 |
-| With TableAcl<8,16> instead of AllowAllSecurity | 80,152 |
+| With TableAcl<8,16> instead of AllowAllSecurity | 80,296 |
 
 There is no heap use and no hidden growth: the broker never allocates
 after construction, so these numbers are also the peak.

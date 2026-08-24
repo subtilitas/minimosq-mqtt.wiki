@@ -585,9 +585,10 @@ inline bool topic_filter_covers(StrView cover, StrView filter);
 
 **The broker core.**
 
-Broker<Traits, Transport, Security> is a single-threaded MQTT 3.1.1
-broker. All state lives inside the object (sized by Traits at compile
-time); after construction it never allocates and never throws.
+Broker<Traits, Transport, Security, Observer> is a single-threaded
+MQTT 3.1.1 broker. All state lives inside the object (sized by Traits
+at compile time); after construction it never allocates and never
+throws.
 
 The transport drives the broker through four entry points:
 
@@ -618,6 +619,10 @@ Contract details:
 Reentrancy: teardown work (will publishing, transport close) is
 deferred to flush_dead() at the tail of each entry point, so nothing
 reenters the packet-build buffer while a message is being routed.
+
+Observability: every decision worth recording is reported through the
+Observer policy (see observer.hpp). The default records nothing and
+costs nothing.
 
 <details><summary>Public declarations</summary>
 
@@ -654,6 +659,12 @@ template <typename T, typename = void> struct traits_max_idle_ms {
 template <typename T> struct traits_max_idle_ms<T, decltype((void)T::max_idle_ms)> {
     static constexpr uint32_t value = T::max_idle_ms;
 };
+template <typename T, typename = void> struct traits_session_expiry_ms {
+    static constexpr uint32_t value = 0;
+};
+template <typename T> struct traits_session_expiry_ms<T, decltype((void)T::session_expiry_ms)> {
+    static constexpr uint32_t value = T::session_expiry_ms;
+};
 
 // A transport that publishes its connection capacity lets the broker
 // check at compile time that the two agree; one that does not is
@@ -664,12 +675,13 @@ template <typename T, typename = void> struct transport_max_connections {
 template <typename T> struct transport_max_connections<T, decltype((void)T::max_connections)> {
     static constexpr size_t value = T::max_connections;
 };
-template <typename Traits, typename Transport, typename Security = AllowAllSecurity> class Broker {
+template <typename Traits, typename Transport, typename Security = AllowAllSecurity, typename Observer = NullObserver> class Broker {
     static constexpr size_t max_connections = Traits::max_connections;
     explicit Broker(Transport& transport) noexcept;
     Broker(const Broker&) = delete;
     Broker& operator=(const Broker&) = delete;
     Security& security() noexcept;
+    Observer& observer() noexcept;
 
     // A new connection was accepted by the transport.
     Err conn_open(size_t ci, uint32_t now_ms);
@@ -765,11 +777,119 @@ struct DefaultTraits {
     // an attacker needs. The member is optional: traits that omit it
     // behave as if it were 0.
     static constexpr uint32_t max_idle_ms = 0;
+
+    // Discard a disconnected persistent (clean-session=0) session after
+    // this long without a connection. 0 disables it, which is the letter
+    // of MQTT 3.1.1 — the protocol has no session expiry, so a session
+    // is meant to live until its client returns.
+    //
+    // That is fine for a closed system and untenable for an open one. A
+    // client that connects with clean-session=0 and then disconnects
+    // cleanly leaves its session behind forever; max_sessions of those
+    // fill the pool with no connection left to reclaim, and every later
+    // client gets CONNACK 0x03. Independently of this timer the broker
+    // evicts the longest-disconnected session rather than refuse a new
+    // client, so a full pool is never fatal — but the timer is what
+    // stops dead sessions accumulating in the first place, and eviction
+    // is the fallback, not the plan. The member is optional: traits that
+    // omit it behave as if it were 0.
+    static constexpr uint32_t session_expiry_ms = 0;
 };
 ```
 </details>
 
 [View source](https://github.com/subtilitas/minimosq-mqtt/blob/main/include/minimosq/broker/config.hpp)
+
+### `minimosq/broker/observer.hpp`
+
+**Broker observability seam.**
+
+The broker already decides everything worth recording: why a
+connection went away, which packet was a protocol violation, which
+message could not be stored, which delivery was dropped. Without a
+seam none of it is visible from outside, so an integrator can log
+authentication and authorization decisions (through the Security
+policy) and nothing else.
+
+Observer is the fourth Broker template parameter. It follows the same
+static-polymorphism pattern as Transport and Security: one method, no
+virtuals, no allocation, and the default (NullObserver) has an empty
+body that optimizes away entirely.
+
+```cpp
+struct MyObserver {
+    void on_event(const minimosq::Event& e) noexcept {
+        log(event_kind_name(e.kind), e.client_id, e.topic);
+    }
+};
+minimosq::Broker<Traits, Transport, Security, MyObserver> broker{transport};
+```
+
+The contract:
+
+* on_event() is called from inside a broker entry point, on the same
+  thread, with the broker mid-operation. It must not call back into
+  the broker (publish(), conn_data(), …) — that would reenter the
+  shared packet build buffer. Copy what you need and return.
+* Every StrView in an Event borrows broker-owned storage and is
+  valid only for the duration of the call.
+* Events are notifications, not a control point. Nothing the
+  observer does changes what the broker then does.
+
+Adding a new EventKind is not a breaking change: an observer switching
+on kind simply does not match the new value. That is why this is one
+method with a tagged struct rather than a method per event.
+
+<details><summary>Public declarations</summary>
+
+```cpp
+enum class EventKind : uint8_t {
+    connection_opened,
+    connection_closed,
+    connect_refused,
+    protocol_violation,
+    transport_send_failed,
+    connect_timeout,
+    keepalive_timeout,
+    idle_timeout,
+    session_created,
+    session_resumed,
+    session_taken_over,
+    session_expired,
+    session_evicted,
+    publish_denied,
+    subscribe_denied,
+    receive_denied,
+    retained_store_failed,
+    retained_stale_purged,
+    delivery_dropped,
+};
+inline const char* event_kind_name(EventKind k) noexcept;
+
+// A broker event. Every field beyond `kind` is optional context; which
+// ones are set is listed against each EventKind above. Unset fields hold
+// the defaults below, so an observer that reads one that does not apply
+// gets an empty view rather than garbage.
+struct Event {
+    static constexpr size_t no_conn = static_cast<size_t>(-1);
+    EventKind kind;
+    size_t ci = no_conn;
+    StrView client_id;
+    StrView topic;
+    Err err = Err::ok;
+    ConnackCode connack = ConnackCode::accepted;
+    QoS qos = QoS::at_most_once;
+    explicit Event(EventKind k) noexcept;
+};
+
+// The default: records nothing, costs nothing.
+struct NullObserver {
+    void on_event(const Event&) noexcept;
+};
+```
+</details>
+
+[View source](https://github.com/subtilitas/minimosq-mqtt/blob/main/include/minimosq/broker/observer.hpp)
 
 ### `minimosq/broker/retained.hpp`
 
@@ -782,6 +902,13 @@ index structure.
 <details><summary>Public declarations</summary>
 
 ```cpp
+
+// Outcome of RetainedStore::set().
+enum class RetainStatus : unsigned char {
+    stored,
+    dropped,
+    stale_purged,
+};
 template <typename Traits> class RetainedStore {
     struct Entry {
         FixedString<Traits::max_topic_len> topic;
@@ -789,12 +916,23 @@ template <typename Traits> class RetainedStore {
         QoS qos = QoS::at_most_once;
     };
 
-    // Store or replace the retained message for a topic. Returns false
-    // when it cannot be stored: store full, or topic/payload exceed the
-    // compile-time limits. (The broker treats that as best-effort and
-    // still forwards the message to live subscribers.)
-    bool set(StrView topic, ByteSpan payload, QoS qos) noexcept;
+    // Store or replace the retained message for a topic.
+    //
+    // A message too large to own, or a full store, cannot be kept: the
+    // broker treats that as best-effort and still forwards the message
+    // to live subscribers. What must not happen is the *previous* value
+    // surviving — a retained topic is a last-known-value slot, and a
+    // subscriber joining later would be handed a stale reading that
+    // looks current, with nothing anywhere saying it is stale. So a
+    // refused update evicts what was there and reports stale_purged.
+    RetainStatus set(StrView topic, ByteSpan payload, QoS qos) noexcept;
     void remove(StrView topic) noexcept;
+
+    // Visit every retained message, matched or not. Used by SUBSCRIBE,
+    // which decides per message which of the session's freshly granted
+    // filters cover it — so it must see each stored message once, not
+    // once per filter.
+    template <typename F> void for_each(F&& f) noexcept;
 
     // Visit every retained message matching a topic filter.
     template <typename F> void for_each_match(StrView filter, F&& f) noexcept;
@@ -873,6 +1011,14 @@ template <typename Traits, typename AuthCtx> struct Session {
     bool has_will = false;
     bool clean_session = true;
     uint16_t conn = no_conn;
+
+    // Set when the connection goes away, read only while disconnected.
+    // disconnect_ms drives Traits::session_expiry_ms; disconnect_order
+    // is a monotonic ticket that answers "which of these has been gone
+    // longest" without the wrap ambiguity a millisecond clock has once a
+    // session has been idle for more than ~24 days.
+    uint32_t disconnect_ms = 0;
+    uint32_t disconnect_order = 0;
 
     // Refreshed by authenticate() on every (re)connect.
     AuthCtx auth_ctx;
