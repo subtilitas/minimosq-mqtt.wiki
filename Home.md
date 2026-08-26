@@ -243,3 +243,7 @@ bridging, persistence across reboots.
 ## License
 
 MIT — see [LICENSE](https://github.com/subtilitas/minimosq-mqtt/blob/main/LICENSE).
+
+---
+
+In collaboration with Claude Code.
