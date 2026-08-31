@@ -1484,3 +1484,37 @@ those explicitly from minimosq/transports/posix/ where available).
 
 [View source](https://github.com/subtilitas/minimosq-mqtt/blob/main/include/minimosq/minimosq.hpp)
 
+## Version
+
+### `minimosq/version.hpp`
+
+**Library version.**
+
+The version exists in two places that must agree: project(minimosq
+VERSION ...) in CMakeLists.txt, which is what find_package() and the
+installed package version file report, and the macros below, which are
+all a vendored copy of include/ carries. The release tarball ships the
+headers on their own, so without this a vendored copy is
+unidentifiable — nothing in the tree says which version it is.
+
+Neither may drift, so CMake reads this header at configure time and
+fails the build if the two disagree.
+
+```cpp
+#include <minimosq/version.hpp>
+static_assert(MINIMOSQ_VERSION_AT_LEAST(0, 4, 0), "minimosq too old");
+```
+
+Macros rather than constants alone, because a version check has to work
+in the preprocessor; the constexpr values below mirror them for code
+that would rather not use macros.
+
+<details><summary>Public declarations</summary>
+
+```cpp
+MINIMOSQ_VERSION_NUMBER(MINIMOSQ_VERSION_MAJOR, MINIMOSQ_VERSION_MINOR, MINIMOSQ_VERSION_PATCH) #define MINIMOSQ_VERSION_AT_LEAST(major, minor, patch) \ (MINIMOSQ_VERSION >= MINIMOSQ_VERSION_NUMBER(major, minor, patch)) #define MINIMOSQ_VERSION_STRINGIFY_(x) #x #define MINIMOSQ_VERSION_STRINGIFY(x) MINIMOSQ_VERSION_STRINGIFY_(x) #define MINIMOSQ_VERSION_STRING \ MINIMOSQ_VERSION_STRINGIFY(MINIMOSQ_VERSION_MAJOR) \ "." MINIMOSQ_VERSION_STRINGIFY(MINIMOSQ_VERSION_MINOR) "." MINIMOSQ_VERSION_STRINGIFY( \ MINIMOSQ_VERSION_PATCH) namespace minimosq;
+```
+</details>
+
+[View source](https://github.com/subtilitas/minimosq-mqtt/blob/main/include/minimosq/version.hpp)
+
