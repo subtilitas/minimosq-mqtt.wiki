@@ -85,7 +85,7 @@ The other examples differ only in their transport:
 Every limit is a compile-time constant from a traits struct, and the
 broker's whole memory cost is `sizeof(Broker<Traits, Transport>)`. Start
 from `minimosq::DefaultTraits`, then tune — see
-[Configuration](https://github.com/subtilitas/minimosq-mqtt/blob/main/Configuration) for each setting and measured footprints.
+[Configuration](Configuration) for each setting and measured footprints.
 
 ## Publishing from the application
 
@@ -99,8 +99,8 @@ broker.publish("device/status", payload, minimosq::QoS::at_least_once,
 
 ## Where to go next
 
-* [Configuration](https://github.com/subtilitas/minimosq-mqtt/blob/main/Configuration) — every traits knob, and what it costs
-* [Security](https://github.com/subtilitas/minimosq-mqtt/blob/main/Security) — authentication and topic ACLs
-* [Transports](https://github.com/subtilitas/minimosq-mqtt/blob/main/Transports) — the transport contract and writing your own
-* [Porting](https://github.com/subtilitas/minimosq-mqtt/blob/main/Porting) — ESP32, bare metal, and other targets
-* [Design notes](https://github.com/subtilitas/minimosq-mqtt/blob/main/Design-Notes) — how the broker works internally
+* [Configuration](Configuration) — every traits knob, and what it costs
+* [Security](Security) — authentication and topic ACLs
+* [Transports](Transports) — the transport contract and writing your own
+* [Porting](Porting) — ESP32, bare metal, and other targets
+* [Design notes](Design-Notes) — how the broker works internally
