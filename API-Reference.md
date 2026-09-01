@@ -1502,7 +1502,7 @@ fails the build if the two disagree.
 
 ```cpp
 #include <minimosq/version.hpp>
-static_assert(MINIMOSQ_VERSION_AT_LEAST(0, 5, 0), "minimosq too old");
+static_assert(MINIMOSQ_VERSION_AT_LEAST(0, 6, 0), "minimosq too old");
 ```
 
 Macros rather than constants alone, because a version check has to work
