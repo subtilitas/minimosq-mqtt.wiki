@@ -1312,9 +1312,8 @@ Write policy: send() only appends. Every ring that gained bytes during
 a poll pass is written once at the end of that pass, after
 broker.tick(), so a pass costs one send() per connection rather than
 one per packet. A ring that fills mid-pass is written and the append
-retried once; a connection whose ring is full while the kernel takes
-nothing is a slow consumer and gets dropped by the broker (send()
-returns false).
+retried once; a span that still does not fit is refused (send()
+returns false) and the broker drops the connection as a slow consumer.
 
 <details><summary>Public declarations</summary>
 
