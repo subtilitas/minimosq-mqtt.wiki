@@ -675,6 +675,16 @@ template <typename T, typename = void> struct transport_max_connections {
 template <typename T> struct transport_max_connections<T, decltype((void)T::max_connections)> {
     static constexpr size_t value = T::max_connections;
 };
+
+// Likewise for the outbound buffer: a transport that publishes its
+// capacity lets the broker check that a whole packet fits, and one that
+// does not (or that does not buffer at all) is left alone.
+template <typename T, typename = void> struct transport_out_buf_size {
+    static constexpr size_t value = 0;
+};
+template <typename T> struct transport_out_buf_size<T, decltype((void)T::out_buf_size)> {
+    static constexpr size_t value = T::out_buf_size;
+};
 template <typename Traits, typename Transport, typename Security = AllowAllSecurity, typename Observer = NullObserver> class Broker {
     static constexpr size_t max_connections = Traits::max_connections;
     explicit Broker(Transport& transport) noexcept;
@@ -1158,6 +1168,13 @@ Rules:
   Traits::max_connections, which catches a mis-sized transport at
   compile time instead of as an out-of-bounds write.
 
+- A transport that buffers outbound bytes may publish
+  `static constexpr size_t out_buf_size`. When it does, Broker
+  static_asserts that it is at least Traits::max_packet_size: a
+  buffer smaller than one packet can never send that packet, to any
+  peer, at any speed, so send() would fail forever rather than
+  transiently.
+
 See transports/posix/ for reference implementations (TCP, unix
 domain sockets, pipes) and transports/tls_adapter.hpp for how a TLS
 engine slots in between.
@@ -1242,6 +1259,10 @@ template <size_t OutBufSize = 4096> class PipeTransport {
     // The pipe transport serves exactly one connection, index 0.
     static constexpr size_t max_connections = 1;
 
+    // See StreamServerTransport: published so Broker can check that one
+    // whole packet fits in the outbound ring.
+    static constexpr size_t out_buf_size = OutBufSize;
+
     // See StreamServerTransport: bounded drain so a chatty peer cannot
     // starve broker.tick().
     static constexpr int max_reads_per_pass = 8;
@@ -1286,6 +1307,11 @@ template <size_t MaxConns, size_t OutBufSize = 4096> class StreamServerTransport
     // Published so Broker can static_assert that the transport has at
     // least Traits::max_connections slots.
     static constexpr size_t max_connections = MaxConns;
+
+    // Published so Broker can static_assert that one whole packet fits.
+    // OutBufSize is declared here and max_packet_size in Traits, with
+    // nothing forcing them to agree.
+    static constexpr size_t out_buf_size = OutBufSize;
 
     // Reads taken from one connection per poll pass. Without a cap, a
     // peer that keeps its socket full is drained until EAGAIN, which
@@ -1454,6 +1480,16 @@ struct NullTlsEngine {
 template <typename Engine, typename RawTransport, size_t MaxConns, size_t BufSize = 4096> class TlsAdapter {
     // Published so Broker can static_assert against Traits.
     static constexpr size_t max_connections = MaxConns;
+
+    // send() encrypts a whole packet into cipher_, so BufSize bounds the
+    // largest packet that can pass through the adapter at all. Published
+    // for the same reason as max_connections: BufSize is declared here
+    // and max_packet_size in Traits, and nothing else makes them agree.
+    //
+    // Necessary, not sufficient: ciphertext is larger than plaintext by
+    // the record overhead, and the raw transport underneath has a buffer
+    // of its own. Both can still refuse a packet this check allows.
+    static constexpr size_t out_buf_size = BufSize;
     explicit TlsAdapter(RawTransport& raw) noexcept;
     Engine* engine(size_t ci) noexcept;
     bool send(size_t ci, ByteSpan plaintext);
