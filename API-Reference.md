@@ -1210,6 +1210,13 @@ systems; the broker core itself never includes OS headers.
 // Monotonic milliseconds. Wraps every ~49 days, which the broker's
 // deadline arithmetic is built to tolerate.
 inline uint32_t posix_now_ms() noexcept;
+
+// Disable Nagle's algorithm on a TCP socket. The transports coalesce
+// their own writes (one per connection per poll pass), so Nagle would
+// only add a round trip's wait to a write that is already complete.
+// Compiles to nothing where the option is not defined; the return value
+// is ignored because there is nothing useful to do with a refusal.
+inline void set_nodelay(int fd) noexcept;
 inline bool set_nonblocking(int fd) noexcept;
 
 // Fixed-size output ring buffer: bytes the peer has not accepted yet.
@@ -1243,6 +1250,10 @@ the "network" is another process on the same box.
 
 The single connection uses index 0; the broker's Traits only needs
 max_connections >= 1.
+
+Write policy is the one StreamServerTransport uses: send() appends,
+and the ring is written once at the end of each poll pass, after
+broker.tick().
 
 Usage:
 ```cpp
@@ -1295,8 +1306,15 @@ The listening-socket setup is the only difference between a TCP and
 a unix-domain-socket MQTT server, so both (tcp.hpp, unix_socket.hpp)
 derive from this class and just provide open(). Everything here is
 nonblocking; each connection owns a fixed output ring for bytes the
-peer has not accepted yet. A connection that overflows its ring is a
-slow consumer and gets dropped by the broker (send() returns false).
+peer has not accepted yet.
+
+Write policy: send() only appends. Every ring that gained bytes during
+a poll pass is written once at the end of that pass, after
+broker.tick(), so a pass costs one send() per connection rather than
+one per packet. A ring that fills mid-pass is written and the append
+retried once; a connection whose ring is full while the kernel takes
+nothing is a slow consumer and gets dropped by the broker (send()
+returns false).
 
 <details><summary>Public declarations</summary>
 
@@ -1322,11 +1340,20 @@ template <size_t MaxConns, size_t OutBufSize = 4096> class StreamServerTransport
     StreamServerTransport(const StreamServerTransport&) = delete;
     StreamServerTransport& operator=(const StreamServerTransport&) = delete;
     ~StreamServerTransport();
+
+    // Queue bytes; they leave at the end of the current poll pass, or at
+    // the end of the next one when called from outside poll_once().
     bool send(size_t ci, ByteSpan bytes);
     void close(size_t ci);
 
+    // The descriptor behind a connection index, or -1 when the slot is
+    // free. For peer-address lookups and socket options; the transport
+    // keeps ownership.
+    int native_handle(size_t ci) const noexcept;
+
     // One poll iteration. Returns the number of fds with events, 0 on
-    // timeout/EINTR. Always calls broker.tick() once.
+    // timeout/EINTR. Always calls broker.tick() once, then writes every
+    // ring that gained bytes during the pass.
     template <typename B> int poll_once(B& broker, int timeout_ms);
 
     // Run until stop(). tick_ms bounds the poll timeout so timeouts and
