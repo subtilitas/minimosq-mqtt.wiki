@@ -344,7 +344,9 @@ template <size_t MaxBodySize> class FrameParser {
     // complete packet. body points into the parser's buffer and is only
     // valid during the call. on_packet returns false to stop consuming
     // (the caller is tearing the connection down); remaining input is
-    // discarded and feed() returns Err::ok.
+    // discarded and feed() returns Err::ok. The packet just delivered is
+    // consumed, so the parser is left on a packet boundary: a later
+    // feed() reads the next packet rather than this one again.
     //
     // On any non-ok result the parser is left in an undefined state and
     // the connection must be closed (or reset() called).
