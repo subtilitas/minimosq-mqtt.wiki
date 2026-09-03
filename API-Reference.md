@@ -1316,7 +1316,17 @@ template <size_t OutBufSize = 4096> class PipeTransport {
     PipeTransport& operator=(const PipeTransport&) = delete;
     ~PipeTransport();
 
-    // Takes ownership of both descriptors.
+    // Takes ownership of both descriptors, on success and on failure
+    // alike: when open() returns false it has closed whatever it was
+    // given, and the transport is left closed. The caller never closes a
+    // descriptor it has passed here — doing so after a failure would
+    // close a number the kernel has since handed to something else.
+    //
+    // Calling open() again closes the pair it already holds first, and
+    // a failed open() leaves the transport closed either way. A
+    // descriptor this transport already holds cannot be handed back:
+    // it is closed by that step, so open() refuses rather than take a
+    // number that is no longer what the caller meant.
     bool open(int read_fd, int write_fd);
     bool closed() const noexcept;
     bool send(size_t ci, ByteSpan bytes);
