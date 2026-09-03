@@ -667,26 +667,6 @@ template <typename T, typename = void> struct traits_session_expiry_ms {
 template <typename T> struct traits_session_expiry_ms<T, decltype((void)T::session_expiry_ms)> {
     static constexpr uint32_t value = T::session_expiry_ms;
 };
-
-// A transport that publishes its connection capacity lets the broker
-// check at compile time that the two agree; one that does not is
-// assumed to be correctly sized (0 = "did not say").
-template <typename T, typename = void> struct transport_max_connections {
-    static constexpr size_t value = 0;
-};
-template <typename T> struct transport_max_connections<T, decltype((void)T::max_connections)> {
-    static constexpr size_t value = T::max_connections;
-};
-
-// Likewise for the outbound buffer: a transport that publishes its
-// capacity lets the broker check that a whole packet fits, and one that
-// does not (or that does not buffer at all) is left alone.
-template <typename T, typename = void> struct transport_out_buf_size {
-    static constexpr size_t value = 0;
-};
-template <typename T> struct transport_out_buf_size<T, decltype((void)T::out_buf_size)> {
-    static constexpr size_t value = T::out_buf_size;
-};
 template <typename Traits, typename Transport, typename Security = AllowAllSecurity, typename Observer = NullObserver> class Broker {
     // The framed size of the widest packet the broker builds: either a
     // forwarded inbound packet, bounded by max_packet_size, or one built
@@ -1093,11 +1073,15 @@ Semantics:
   per-delivery receive check backs this up regardless.
 
 Security notes:
-- Passwords are compared in constant time, but they are stored
-  and transmitted in plain text — that is MQTT 3.1.1. Run TLS
-  underneath (see docs/tls.md) for anything real, and swap the
-  comparison for a salted-hash check if plaintext storage does
-  not fit your threat model (the policy interface doesn't care).
+- Usernames and passwords are both compared in constant time
+  with respect to their contents, so neither the presence of a
+  username nor how far a guess matches one is observable. The
+  length of a stored secret is: the comparison runs over the
+  shorter of the two. Both are stored and transmitted in plain
+  text — that is MQTT 3.1.1. Run TLS underneath (see docs/tls.md)
+  for anything real, and swap the comparison for a salted-hash
+  check if plaintext storage does not fit your threat model (the
+  policy interface doesn't care).
 - Identity is username-based. For client-certificate or
   client-id-based identity, write your own policy; this file is
   also the worked example for that.
@@ -1208,6 +1192,29 @@ engine slots in between.
 
 // A transport that swallows everything. Useful for tests and for
 // exercising application-side publish logic without any I/O.
+// A transport that publishes its connection capacity lets the broker
+// check at compile time that the two agree; one that does not is
+// assumed to be correctly sized (0 = "did not say").
+template <typename T, typename = void> struct transport_max_connections {
+    static constexpr size_t value = 0;
+};
+template <typename T> struct transport_max_connections<T, decltype((void)T::max_connections)> {
+    static constexpr size_t value = T::max_connections;
+};
+
+// Likewise for the outbound buffer: a transport that publishes its
+// capacity lets the broker check that a whole packet fits, and one that
+// does not (or that does not buffer at all) is left alone.
+template <typename T, typename = void> struct transport_out_buf_size {
+    static constexpr size_t value = 0;
+};
+template <typename T> struct transport_out_buf_size<T, decltype((void)T::out_buf_size)> {
+    static constexpr size_t value = T::out_buf_size;
+};
+
+// The tighter of a wrapper's own capacity and the one it wraps. A
+// wrapped transport that publishes nothing (0) constrains nothing.
+constexpr size_t narrower_capacity(size_t own, size_t wrapped) noexcept;
 struct NullTransport {
     bool send(size_t conn, ByteSpan bytes) noexcept;
     void close(size_t conn) noexcept;
@@ -1528,17 +1535,24 @@ struct NullTlsEngine {
 // negotiate the max_fragment_length extension and shrink this.
 template <typename Engine, typename RawTransport, size_t MaxConns, size_t BufSize = 4096> class TlsAdapter {
     // Published so Broker can static_assert against Traits.
-    static constexpr size_t max_connections = MaxConns;
+    // The broker checks its Traits against whatever a transport
+    // publishes, and this adapter is what it sees. Publishing MaxConns
+    // alone would hide a raw transport with fewer slots: the broker
+    // would hand out an index the raw transport refuses, and
+    // StreamServerTransport answers Err::state by closing the fresh
+    // socket. The narrower of the two is the real capacity.
+    static constexpr size_t max_connections = narrower_capacity(MaxConns, transport_max_connections<RawTransport>::value);
 
     // send() encrypts a whole packet into cipher_, so BufSize bounds the
-    // largest packet that can pass through the adapter at all. Published
-    // for the same reason as max_connections: BufSize is declared here
-    // and max_packet_size in Traits, and nothing else makes them agree.
+    // largest packet that can pass through the adapter — and then the
+    // ciphertext goes to the raw transport's buffer, which bounds it
+    // again. Publishing BufSize alone would have the broker check this
+    // adapter's scratch buffer and never the ring the bytes land in.
     //
-    // Necessary, not sufficient: ciphertext is larger than plaintext by
-    // the record overhead, and the raw transport underneath has a buffer
-    // of its own. Both can still refuse a packet this check allows.
-    static constexpr size_t out_buf_size = BufSize;
+    // Still necessary rather than sufficient: ciphertext is larger than
+    // plaintext by the record overhead, which neither number accounts
+    // for, so a packet this check allows can still be refused.
+    static constexpr size_t out_buf_size = narrower_capacity(BufSize, transport_out_buf_size<RawTransport>::value);
     explicit TlsAdapter(RawTransport& raw) noexcept;
     Engine* engine(size_t ci) noexcept;
     bool send(size_t ci, ByteSpan plaintext);
