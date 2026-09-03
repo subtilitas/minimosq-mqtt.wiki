@@ -686,6 +686,10 @@ template <typename T> struct transport_out_buf_size<T, decltype((void)T::out_buf
     static constexpr size_t value = T::out_buf_size;
 };
 template <typename Traits, typename Transport, typename Security = AllowAllSecurity, typename Observer = NullObserver> class Broker {
+    // The framed size of the widest packet the broker builds: either a
+    // forwarded inbound packet, bounded by max_packet_size, or one built
+    // from stored parts. A transport's outbound buffer must hold this.
+    static constexpr size_t out_size = packet_overhead + (Traits::max_packet_size > stored_body_max ? Traits::max_packet_size;
     static constexpr size_t max_connections = Traits::max_connections;
     explicit Broker(Transport& transport) noexcept;
     Broker(const Broker&) = delete;
