@@ -30,7 +30,7 @@ minimosq::Broker<MyTraits, MyTransport> broker{transport};
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `max_connections` | `8` | Simultaneous transport connections (sockets). Connection indices handed to the broker must be < max_connections. |
-| `max_sessions` | `8` | MQTT sessions, including disconnected persistent (clean-session=0) sessions. Must be >= max_connections to accept every connection. |
+| `max_sessions` | `8` | MQTT sessions, including disconnected persistent (clean-session=0) sessions. At least max_connections to give every connection a session of its own. A smaller value is supported: a CONNECT that finds the pool full evicts the session disconnected longest, and is refused with CONNACK 0x03 when every session is connected. |
 | `max_subscriptions_per_session` | `8` | Topic filters one session may hold. A SUBSCRIBE beyond this answers 0x80 for the excess entries. |
 | `max_topic_len` | `128` | Longest accepted topic name / topic filter, in bytes. |
 | `max_client_id_len` | `64` | Longest accepted client identifier, in bytes. Longer ids are refused with CONNACK 0x02. The spec only requires 23. |

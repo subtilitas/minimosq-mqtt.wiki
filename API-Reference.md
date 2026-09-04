@@ -206,7 +206,7 @@ template <typename T, size_t Capacity> class StaticVector {
     StaticVector() = default;
     ~StaticVector();
 
-    // Element storage is in-object; copying would be easy to add but the
+    // Element storage is in-object; copying could be added but the
     // library never needs it, so it is disabled to prevent accidents.
     StaticVector(const StaticVector&) = delete;
     StaticVector& operator=(const StaticVector&) = delete;
@@ -443,7 +443,7 @@ inline ByteSpan frame_packet(uint8_t* buf, uint8_t first_byte, size_t body_len);
 inline ByteSpan build_connack(uint8_t* buf, size_t cap, bool session_present, ConnackCode code);
 inline ByteSpan build_publish(uint8_t* buf, size_t cap, StrView topic, ByteSpan payload, QoS qos, bool retain, bool dup, uint16_t packet_id);
 
-// PUBACK / PUBREC / PUBREL / PUBCOMP / UNSUBACK all carry just a packet
+// PUBACK / PUBREC / PUBREL / PUBCOMP / UNSUBACK all carry only a packet
 // id; PUBREL gets its mandated flag nibble 0x02 [MQTT-3.6.1-1].
 inline ByteSpan build_packet_id_only(uint8_t* buf, size_t cap, PacketType type, uint16_t packet_id);
 inline ByteSpan build_pingresp(uint8_t* buf, size_t cap);
@@ -711,7 +711,7 @@ template <typename Traits, typename Transport, typename Security = AllowAllSecur
 The broker is parameterized on a Traits type providing the constants
 below. All storage is sized from these at compile time; the broker
 performs no allocation, so the memory cost of a configuration is
-simply sizeof(Broker<Traits, ...>) and can be inspected at build time
+sizeof(Broker<Traits, ...>), which can be inspected at build time
 (e.g. with static_assert).
 
 Define your own traits struct with the same members to tune capacity;
@@ -726,7 +726,10 @@ struct DefaultTraits {
     static constexpr size_t max_connections = 8;
 
     // MQTT sessions, including disconnected persistent (clean-session=0)
-    // sessions. Must be >= max_connections to accept every connection.
+    // sessions. At least max_connections to give every connection a
+    // session of its own. A smaller value is supported: a CONNECT that
+    // finds the pool full evicts the session disconnected longest, and
+    // is refused with CONNACK 0x03 when every session is connected.
     static constexpr size_t max_sessions = 8;
 
     // Topic filters one session may hold. A SUBSCRIBE beyond this
@@ -858,7 +861,7 @@ The contract:
   observer does changes what the broker then does.
 
 Adding a new EventKind is not a breaking change: an observer switching
-on kind simply does not match the new value. That is why this is one
+on kind does not match the new value. That is why this is one
 method with a tagged struct rather than a method per event.
 
 <details><summary>Public declarations</summary>
@@ -1388,7 +1391,7 @@ template <size_t OutBufSize = 4096> class PipeTransport {
 
 The listening-socket setup is the only difference between a TCP and
 a unix-domain-socket MQTT server, so both (tcp.hpp, unix_socket.hpp)
-derive from this class and just provide open(). Everything here is
+derive from this class and provide open(). Everything here is
 nonblocking; each connection owns a fixed output ring for bytes the
 peer has not accepted yet.
 
