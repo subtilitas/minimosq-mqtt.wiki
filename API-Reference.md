@@ -1560,6 +1560,22 @@ struct MyTlsEngine {
     // complete and the library cannot buffer).
     bool encrypt(minimosq::ByteSpan plain,
                  uint8_t* cipher, size_t cipher_cap, size_t& cipher_len);
+
+    // OPTIONAL. An engine that buffers a record — accepting it from
+    // encrypt() with nothing to write yet — must offer this, or the
+    // record never leaves: encrypt() reporting success is the only
+    // signal the broker gets, and it moves on. The adapter calls it
+    // once per connection per pass and writes whatever comes back.
+    // Return false on a fatal TLS error. Engines that never buffer
+    // may omit it.
+    bool drain(uint8_t* cipher, size_t cipher_cap, size_t& cipher_len);
+
+    // OPTIONAL. Bytes a record adds to the plaintext it carries.
+    // When given, the adapter subtracts it from the buffer size it
+    // publishes, so Broker's outbound-size check accounts for the
+    // growth instead of discovering it as a refusal at run time —
+    // which is an abnormal disconnect, and publishes the will.
+    static constexpr size_t record_overhead = 0;
 };
 ```
 
@@ -1570,6 +1586,31 @@ encryption. It is not a security boundary of any kind.
 <details><summary>Public declarations</summary>
 
 ```cpp
+
+// Undefined: named only inside decltype, to form an lvalue of a type.
+template <typename T> T& lvalue() noexcept;
+
+// An engine that buffers records offers drain(); one that never does may
+// omit it, and the adapter then has nothing to pump.
+template <typename E, typename = void> struct engine_has_drain {
+    static constexpr bool value = false;
+};
+template <typename E> struct engine_has_drain<E, decltype((void)static_cast<bool>(tls_detail::lvalue<E>().drain( tls_detail::lvalue<uint8_t*>(), tls_detail::lvalue<size_t>(), tls_detail::lvalue<size_t>())))> {
+    // The cast is the point: a drain() returning void matches the shape
+    // but not the contract, and would fail to compile where the adapter
+    // tests the result. It is rejected here instead.
+    static constexpr bool value = true;
+};
+
+// Bytes a record adds to its plaintext; 0 when the engine does not say.
+template <typename E, typename = void> struct engine_record_overhead {
+    static constexpr size_t value = 0;
+};
+template <typename E> struct engine_record_overhead<E, decltype((void)size_t{E::record_overhead})> {
+    // Braced, so a member that is not a non-narrowing size_t constant —
+    // signed, or too wide — is not detected rather than subtracted.
+    static constexpr size_t value = size_t;
+};
 
 // Wiring demonstration only: copies bytes through unchanged.
 struct NullTlsEngine {
@@ -1606,11 +1647,38 @@ template <typename Engine, typename RawTransport, size_t MaxConns, size_t BufSiz
     // Still necessary rather than sufficient: ciphertext is larger than
     // plaintext by the record overhead, which neither number accounts
     // for, so a packet this check allows can still be refused.
-    static constexpr size_t out_buf_size = narrower_capacity(BufSize, transport_out_buf_size<RawTransport>::value);
+    // What a packet may occupy before the engine adds its record
+    // framing. Publishing BufSize itself would have Broker check a
+    // number the ciphertext then exceeds, and encrypt() would refuse
+    // every full-size packet — a refusal the broker reads as an abnormal
+    // disconnect, which publishes the peer's will. Accounting for the
+    // growth here turns that into a build failure instead.
+    static constexpr size_t record_overhead = engine_record_overhead<Engine>::value;
+
+    // Ciphertext has to fit the adapter's scratch and the wrapped
+    // transport's buffer, so the narrower of the two is the real
+    // ciphertext capacity. The overhead comes off that, not off BufSize:
+    // subtracting first and narrowing after publishes the raw
+    // transport's full buffer as plaintext capacity whenever it is the
+    // tighter one, which is exactly the case this accounts for.
+    static constexpr size_t cipher_capacity = narrower_capacity(BufSize, transport_out_buf_size<RawTransport>::value);
+    static constexpr size_t out_buf_size = cipher_capacity - record_overhead;
     explicit TlsAdapter(RawTransport& raw) noexcept;
     Engine* engine(size_t ci) noexcept;
     bool send(size_t ci, ByteSpan plaintext);
     void close(size_t ci);
+
+    // Write out whatever the engines are holding. A no-op for engines
+    // that do not offer drain(), which are the ones that never buffer.
+    //
+    // Both failures here end the connection. A drain() refusal is a
+    // fatal TLS error by the same rule as on_ciphertext(). A refused
+    // write is worse than a dropped packet: the record has already left
+    // the engine and cannot be put back, so the peer's stream would
+    // resume mid-record. Reporting it from here is safe — this runs from
+    // the driver's tick(), not from inside send(), so nothing is
+    // iterating the broker's sessions.
+    template <typename B> void drain_engines(B& broker);
     template <typename B> struct Driver {
         TlsAdapter& tls;
         B& broker;
