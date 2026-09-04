@@ -93,6 +93,31 @@ Slot-stable storage for objects with independent lifetimes (sessions,
 retained messages). Objects keep their address from alloc() to
 release(), so raw pointers/indices into the pool stay valid.
 
+alloc() value-initialises: new (slot) T(). For a T with no
+user-provided default constructor, value-initialisation itself
+zero-initialises the object before any constructor or default member
+initialiser runs. The zeroing is that rule, not a constructor doing
+the work. It is what the broker relies on: slots are reused, and a
+session must not start life holding the topic and payload bytes of
+the client that had the slot before it. The guarantee covers members,
+not the padding between them, which may still hold what the previous
+occupant left; nothing here reads padding. A T with a user-provided
+default constructor gets no zero-initialisation at all — that
+constructor runs on its own — so a reuser relying on this must check
+which case its type is in. Note that T() = default; declared in the
+class is not user-provided and stays in the first case.
+
+It costs one zeroing of sizeof(T) per alloc(). Measured with GCC 13 on
+x86-64, a session at DefaultTraits is a little over 7 KB, so that is
+roughly 7 KB per CONNECT; the figure moves with the traits, the
+compiler and the ABI.
+
+T must not throw on construction or destruction, and neither must a
+callable passed to for_each(): both run inside noexcept members, so a
+throwing one terminates. Within the library the only user-supplied
+code reaching for_each() is the Observer, whose own contract carries
+the same requirement.
+
 <details><summary>Public declarations</summary>
 
 ```cpp
@@ -198,6 +223,27 @@ inline StrView as_str(ByteSpan b) noexcept;
 A drop-in replacement for the small subset of std::vector the broker
 needs, backed entirely by in-object storage. Never allocates, never
 throws: push_back/emplace_back report failure instead.
+
+T must not throw on value-initialisation, copy construction,
+assignment or destruction. The mutators are noexcept and do all four
+inside themselves — emplace_back() value-initialises with T(), which
+zeroes a scalar rather than leaving it indeterminate, push_back()
+copy-constructs, remove_ordered() and remove_unordered() assign from
+an rvalue to close the gap, and clear() destroys — so a throwing
+element type terminates rather than propagating. Assignment covers
+both operators: an rvalue binds to a copy-assignment operator when
+the type has no move assignment, so a throwing copy assignment is
+just as fatal. The library stores scalars and aggregates of
+fixed-size arrays here, none of which can throw; the requirement is
+stated for anyone reusing the container.
+
+Known deviation: ptr() launders the address of a slot whether or not
+an object is live in it, and begin()/end() form that address on an
+empty vector. [ptr.launder] requires a live object, so those two cases
+are undefined by the letter of the standard. They are on the hottest
+path in the library and no misbehaviour has been observed — the suite
+runs clean under AddressSanitizer and UndefinedBehaviorSanitizer with
+-fno-sanitize-recover=all. Recorded rather than papered over.
 
 <details><summary>Public declarations</summary>
 
@@ -855,6 +901,13 @@ The contract:
   Republishing an event to an audit topic is the obvious way to hit
   this. Queue it and publish from your own loop instead. Nothing
   enforces the rule: it is a contract, not a guard.
+* on_event() must not throw. The broker's own entry points are not
+  noexcept, but some of the paths that reach on_event() run inside
+  Pool::for_each(), which is noexcept — the loop over sessions that
+  routes a publish is one — so an exception leaving on_event() on
+  such a path terminates rather than propagating. The requirement
+  covers every event: an observer cannot tell which path raised
+  one.
 * Every StrView in an Event borrows broker-owned storage and is
   valid only for the duration of the call.
 * Events are notifications, not a control point. Nothing the
@@ -1215,6 +1268,7 @@ The transport drives the broker in return:
 broker.conn_open(ci, now_ms);        // after accepting a connection
 broker.conn_data(ci, bytes, now_ms); // whenever bytes arrive
 broker.conn_closed(ci);              // peer hung up / io error
+                                     // (no timestamp: see below)
 broker.tick(now_ms);                 // periodically (e.g. every 100 ms)
 ```
 
@@ -1224,6 +1278,21 @@ Rules:
 - Single-threaded: all calls into one broker must come from the
   same thread (or be externally serialized).
 - now_ms is a monotonic millisecond clock; wrap-around is handled.
+
+- conn_closed() takes no timestamp. The disconnect it records — the
+  one Traits::session_expiry_ms measures from — is stamped with the
+  most recent time the broker was given, so the error is bounded by
+  the interval between the calls that record the clock, conn_data()
+  and tick(). Which way it runs is the transport's ordering.
+  Reporting the close before the next timestamped call — what both
+  reference transports do, one poll pass — leaves the stamp at or
+  before the real close, so the expiry deadline is early by up to
+  that interval. Calling tick() first, after the peer has already
+  gone, stamps the close late by the same bound. A
+  session_expiry_ms comparable to the interval is the case to watch
+  either way; it is in milliseconds and nothing constrains it to be
+  larger. The ordering used to pick an eviction victim is a
+  counter, not a clock, and is unaffected.
 
 - A transport may publish `static constexpr size_t max_connections`.
   When it does, Broker static_asserts that it is at least
